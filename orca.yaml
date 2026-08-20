@@ -1,0 +1,11 @@
+worktree:
+  sharedDirectories:
+    - venv
+
+scripts:
+  setup: |
+    src="$ORCA_ROOT_PATH/004. 에르메스 NAS 분류기/.env"
+    if [ -f "$src" ]; then
+      mkdir -p "004. 에르메스 NAS 분류기"
+      cp "$src" "004. 에르메스 NAS 분류기/.env"
+    fi
