@@ -15,20 +15,30 @@ import subprocess
 from pathlib import Path
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from urllib.parse import parse_qs, urlparse
+import urllib.request
 
 # 경로 바인딩
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
+PIPELINE_SCRIPT_DIR = PROJECT_ROOT / "005. 아톰-모하비-아우룸 협업 파이프라인" / "scripts"
+if str(PIPELINE_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(PIPELINE_SCRIPT_DIR))
+from deployment_quality_gate import validate_draft_file
 PROCESSED_DIR = PROJECT_ROOT / "data" / "processed"
 METADATA_DIR = PROCESSED_DIR / "metadata"
 EVENT_QUEUE_DB = PROJECT_ROOT / "data" / "atom_watcher" / "atom_baseline.sqlite"
 TOTAL_FILES = 94513
 # 005 아톰-모하비-아우룸 협업 파이프라인 스테이징 루트 (아톰)
 PIPELINE_ROOT = Path("/home/caiser77/AI_BASE")
+EFFICIENCY_WORKER_STATE = PROCESSED_DIR / "efficiency_worker_state.json"
+EFFICIENCY_INDEX_STATE = PROCESSED_DIR / "efficiency_index_state.json"
+GATEWAY_STATE = Path("/home/caiser77/.hermes/profiles/aurum_slack/gateway_state.json")
+VLLM_METRICS_URLS = ("http://127.0.0.1:8089/metrics", "http://127.0.0.1:8090/metrics")
+_EFFICIENCY_PREVIOUS = {}
 
 def get_gpu_status():
     try:
         res = subprocess.check_output(
-            ["/usr/bin/nvidia-smi", "--query-gpu=utilization.gpu,memory.used,memory.total,temperature.gpu", "--format=csv,noheader,nounits"],
+            ["/usr/bin/nvidia-smi", "--query-gpu=utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw", "--format=csv,noheader,nounits"],
             encoding="utf-8"
         )
         parts = res.strip().split("\n")[0].split(", ")
@@ -36,6 +46,7 @@ def get_gpu_status():
         mem_used = parts[1]
         mem_total = parts[2]
         temp = parts[3]
+        power = parts[4]
 
         vram_str = "N/A"
         try:
@@ -46,10 +57,11 @@ def get_gpu_status():
         return {
             "util": f"{gpu_util}%" if gpu_util != "[N/A]" else "N/A",
             "vram": vram_str,
-            "temp": f"{temp}°C" if temp != "[N/A]" else "N/A"
+            "temp": f"{temp}°C" if temp != "[N/A]" else "N/A",
+            "power": f"{float(power):.1f} W" if power != "[N/A]" else "N/A",
         }
     except Exception:
-        return {"util": "Offline", "vram": "Offline", "temp": "Offline"}
+        return {"util": "Offline", "vram": "Offline", "temp": "Offline", "power": "Offline"}
 
 def get_cpu_temp():
     try:
@@ -72,6 +84,86 @@ def get_cpu_ram_status():
         return cpu, ram
     except Exception:
         return "N/A", "N/A"
+
+
+def _read_recent_json(path, max_age=900):
+    try:
+        if time.time() - path.stat().st_mtime > max_age:
+            return {"state": "unknown", "reason": "stale"}
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {"state": "unknown", "reason": "missing"}
+
+
+def get_efficiency_metrics():
+    """Measure useful inference work instead of treating resident GPU kernels as work."""
+    global _EFFICIENCY_PREVIOUS
+    names = (
+        "num_requests_running", "num_requests_waiting", "prompt_tokens_total",
+        "generation_tokens_total", "request_success_total",
+    )
+    totals = {name: 0.0 for name in names}
+    models = []
+    reachable = 0
+    pattern = re.compile(r"^vllm:(%s)\{([^}]*)\}\s+([-+0-9.eE]+)$" % "|".join(names))
+    for url in VLLM_METRICS_URLS:
+        try:
+            with urllib.request.urlopen(url, timeout=1.5) as response:
+                body = response.read().decode("utf-8", errors="replace")
+            reachable += 1
+        except Exception:
+            continue
+        for line in body.splitlines():
+            match = pattern.match(line)
+            if not match:
+                continue
+            metric, labels, raw_value = match.groups()
+            value = float(raw_value)
+            totals[metric] += value
+            model_match = re.search(r'model_name="([^"]+)"', labels)
+            if model_match and model_match.group(1) not in models:
+                models.append(model_match.group(1))
+
+    now = time.monotonic()
+    elapsed = now - _EFFICIENCY_PREVIOUS.get("time", now)
+    generation_rate = 0.0
+    prompt_rate = 0.0
+    requests_per_minute = 0.0
+    if _EFFICIENCY_PREVIOUS and elapsed > 0:
+        generation_rate = max(0.0, totals["generation_tokens_total"] - _EFFICIENCY_PREVIOUS.get("generation", 0.0)) / elapsed
+        prompt_rate = max(0.0, totals["prompt_tokens_total"] - _EFFICIENCY_PREVIOUS.get("prompt", 0.0)) / elapsed
+        requests_per_minute = max(0.0, totals["request_success_total"] - _EFFICIENCY_PREVIOUS.get("requests", 0.0)) * 60.0 / elapsed
+    _EFFICIENCY_PREVIOUS = {
+        "time": now,
+        "generation": totals["generation_tokens_total"],
+        "prompt": totals["prompt_tokens_total"],
+        "requests": totals["request_success_total"],
+    }
+
+    try:
+        gateway = json.loads(GATEWAY_STATE.read_text(encoding="utf-8"))
+        gateway_age = max(0.0, time.time() - GATEWAY_STATE.stat().st_mtime)
+    except Exception:
+        gateway = {}
+        gateway_age = -1
+    gateway_agents = max(0, int(gateway.get("active_agents") or 0)) if 0 <= gateway_age <= 180 else 0
+    gateway_process = _proc_alive("hermes_cli.main --profile aurum_slack gateway run")
+    gateway_runtime_state = "running" if gateway_process == "active" else "stopped"
+    return {
+        "generated_tokens_per_sec": round(generation_rate, 2),
+        "prompt_tokens_per_sec": round(prompt_rate, 2),
+        "completed_requests_per_min": round(requests_per_minute, 2),
+        "running_requests": int(totals["num_requests_running"]),
+        "waiting_requests": int(totals["num_requests_waiting"]),
+        "metrics_endpoints": f"{reachable}/{len(VLLM_METRICS_URLS)}",
+        "models": models,
+        "gateway_state": gateway_runtime_state,
+        "gateway_active_agents": gateway_agents,
+        "gateway_state_age_seconds": round(gateway_age, 1) if gateway_age >= 0 else None,
+        "batch_worker": _read_recent_json(EFFICIENCY_WORKER_STATE),
+        "incremental_index": _read_recent_json(EFFICIENCY_INDEX_STATE),
+        "event_queue": _event_queue_metrics(),
+    }
 
 def get_mac_status():
     metrics_path = PROCESSED_DIR / "metrics_mac.json"
@@ -127,8 +219,19 @@ def _summary_state(meta):
     """
     if meta.get("status") == "failed":
         return "extract_failed"
-    summary_block = meta.get("ai_summary")
     classification_block = meta.get("ai_classification")
+    # 최신 분류 파이프라인의 정상 요약을 먼저 본다. 구형 ai_summary가 실패
+    # placeholder여도 분류 결과가 유효하면 실제 가공은 완료된 것이다.
+    if isinstance(classification_block, dict):
+        classification_summary = str(classification_block.get("summary") or "").strip()
+        classification_low = classification_summary.lower()
+        if classification_summary and not any(
+            marker in classification_summary or marker in classification_low
+            for marker in SUMMARY_FAIL_MARKERS
+        ):
+            return "done"
+
+    summary_block = meta.get("ai_summary")
     if not summary_block and not classification_block:
         return "pending"
 
@@ -204,6 +307,7 @@ def get_pipeline_status():
         "mac_launchd": mac.get("launchd", "unknown"),
         "mac_updated": mac.get("updated", ""),
         "mac_jobs": mac.get("jobs", []),
+        "mac_history": mac.get("history", []),
         "mac_active_jobs": mac.get("active_jobs", []),
         "mac_idle_reason": mac.get("idle_reason", ""),
         "mac_last_action": mac.get("last_action", ""),
@@ -214,7 +318,7 @@ def get_pipeline_status():
 
 
 def _event_queue_counts():
-    counts = {"pending": 0, "processing": 0, "failed": 0}
+    counts = {"pending": 0, "processing": 0, "stale_processing": 0, "failed": 0}
     try:
         conn = sqlite3.connect(str(EVENT_QUEUE_DB))
         try:
@@ -224,7 +328,57 @@ def _event_queue_counts():
             conn.close()
     except Exception:
         pass
+    if counts.get("processing", 0) and _proc_alive("atom_event_queue_worker.py") != "active":
+        counts["stale_processing"] = counts["processing"]
+        counts["processing"] = 0
     return counts
+
+
+def _event_queue_metrics():
+    """Expose actionable queue states and separate infrastructure from extraction failures."""
+    result = {
+        "status": _event_queue_counts(),
+        "failure_causes": {
+            "nas_unavailable": 0,
+            "timeout": 0,
+            "model_or_api": 0,
+            "other_extraction": 0,
+            "confirmed_missing": 0,
+        },
+        "reconciled": {},
+    }
+    try:
+        conn = sqlite3.connect(str(EVENT_QUEUE_DB))
+        try:
+            causes = {key: 0 for key in ("nas_unavailable", "timeout", "model_or_api", "other_extraction")}
+            for (raw_error,) in conn.execute("SELECT last_error FROM event_queue WHERE status='failed'"):
+                error = str(raw_error or "").lower()
+                if (
+                    error == "path no longer exists"
+                    or error.startswith("path check error: [errno 19]")
+                    or error.startswith("path check error: [errno 112]")
+                ):
+                    causes["nas_unavailable"] += 1
+                elif "timeout" in error or "timed out" in error:
+                    causes["timeout"] += 1
+                elif any(token in error for token in ("model", "ollama", "vllm", "connection refused", "http")):
+                    causes["model_or_api"] += 1
+                else:
+                    causes["other_extraction"] += 1
+            causes["confirmed_missing"] = int(result["status"].get("quarantined_missing", 0))
+            result["failure_causes"] = causes
+            try:
+                for reason, count in conn.execute(
+                    "SELECT reason, COUNT(*) FROM event_queue_reconciliation_audit GROUP BY reason"
+                ):
+                    result["reconciled"][str(reason)] = int(count)
+            except sqlite3.OperationalError:
+                pass
+        finally:
+            conn.close()
+    except Exception:
+        pass
+    return result
 
 
 def _latest_stage_job(stage):
@@ -256,7 +410,33 @@ def _activity_state(active, waiting):
     return "idle"
 
 
-def build_ai_activity(pipeline, atom_gpu_util):
+def get_active_vllm_containers():
+    """005 파이프라인과 무관하게, 지금 이 순간 떠 있는 vLLM 컨테이너 이름 목록.
+
+    sudo 없이 동작(caiser77이 docker 그룹에 속해 있어 `docker ps`는 그대로 호출 가능).
+    """
+    try:
+        out = subprocess.run(
+            ["docker", "ps", "--filter", "name=vllm", "--format", "{{.Names}}"],
+            capture_output=True, text=True, timeout=3,
+        )
+        return [n for n in out.stdout.strip().split("\n") if n]
+    except Exception:
+        return []
+
+
+def build_ai_activity(pipeline, atom_gpu_util, mac_data=None, efficiency=None):
+    """아톰·아우룸맥의 '지금 하는 일'을 표시한다.
+
+    005 협업 파이프라인(NAS 전수조사 백필)은 2026-08-20 리밸런싱으로 중지되어
+    그 신호(raw/drafting/mac_jobs 등)가 상시 0으로 고정될 수 있다. 그 상태를
+    '유휴'로 오인 표시하지 않도록, 파이프라인 신호가 비어 있을 때는 실제 프로세스
+    기반 신호(아톰 vLLM 컨테이너 GPU 사용, 아우룸맥 mac_metrics_daemon이 보고하는
+    실행 중 Hermes 작업/로컬 추론)로 대체한다. 005 신호가 있으면 그쪽이 더
+    구체적이므로 우선한다.
+    """
+    mac_data = mac_data or {}
+    efficiency = efficiency or {}
     q = _event_queue_counts()
     raw = int(pipeline.get("raw") or 0)
     drafting = int(pipeline.get("drafting_atom") or 0)
@@ -269,39 +449,90 @@ def build_ai_activity(pipeline, atom_gpu_util):
     except Exception:
         pass
 
+    pipeline_atom_busy = raw > 0 or q.get("processing", 0) > 0
     atom_latest = _latest_stage_job("raw") or _latest_stage_job("drafting") or _latest_stage_job("review")
-    atom_title = atom_latest.get("title") if atom_latest else "신규 NAS 이벤트 감시"
-    atom_active = raw > 0 or q.get("pending", 0) > 0 or q.get("processing", 0) > 0 or gpu_num >= 5
-    atom_waiting = admin > 0 or drafting > 0
+    vllm_containers = get_active_vllm_containers()
+    useful_inference = (
+        int(efficiency.get("running_requests") or 0) > 0
+        or float(efficiency.get("generated_tokens_per_sec") or 0) > 0.05
+        or int(efficiency.get("gateway_active_agents") or 0) > 0
+    )
+    batch_state = (efficiency.get("batch_worker") or {}).get("state")
+    index_state = (efficiency.get("incremental_index") or {}).get("state")
+    atom_active = pipeline_atom_busy or useful_inference or batch_state == "running" or index_state == "running"
+    paused_state = batch_state == "paused" or index_state == "paused"
+    atom_waiting = admin > 0 or drafting > 0 or q.get("pending", 0) > 0 or q.get("stale_processing", 0) > 0 or paused_state
     if raw > 0:
         atom_task = "1차 요약 입력을 협업 파이프라인으로 넘기는 중"
+        atom_title = atom_latest.get("title") if atom_latest else "신규 NAS 이벤트 감시"
         atom_next = "엔진이 02_drafting으로 전이 후 맥에 배정"
-    elif q.get("pending", 0) or q.get("processing", 0):
+    elif q.get("processing", 0):
         atom_task = "NAS 신규/변경 이벤트 추출 처리 중"
+        atom_title = atom_latest.get("title") if atom_latest else "신규 NAS 이벤트 감시"
         atom_next = "처리 완료 후 요약 산출물 생성"
+    elif index_state == "running":
+        atom_task = "변경 문서 증분 색인 중"
+        atom_title = "FAISS 임베딩 재사용·갱신"
+        atom_next = "대화 요청 발생 시 자동 일시정지"
+    elif paused_state:
+        paused_detail = efficiency.get("batch_worker") if batch_state == "paused" else efficiency.get("incremental_index")
+        atom_task = "실시간 요청 우선으로 배치 작업 일시정지"
+        atom_title = (paused_detail or {}).get("reason", "대화 처리 중")
+        atom_next = "요청 종료 후 자동 재개"
+    elif q.get("pending", 0):
+        atom_task = "NAS 변경 이벤트 처리 대기"
+        atom_title = f"대기 {q.get('pending', 0)}건"
+        atom_next = "실시간 요청이 없으면 자동 처리"
+    elif q.get("stale_processing", 0):
+        atom_task = "과거 중단 상태 점검 필요"
+        atom_title = f"처리 상태가 남은 이벤트 {q.get('stale_processing', 0)}건"
+        atom_next = "산출물 대조 후 재처리 여부 결정"
     elif admin > 0:
         atom_task = "검토 완료본 승인 대기"
+        atom_title = atom_latest.get("title") if atom_latest else "신규 NAS 이벤트 감시"
         atom_next = "승인 또는 거절 필요"
     elif drafting > 0:
         atom_task = "맥 작업 결과 동기화/후처리 대기"
+        atom_title = atom_latest.get("title") if atom_latest else "신규 NAS 이벤트 감시"
         atom_next = "맥 상태 회수 또는 중복 아카이브"
+    elif vllm_containers and useful_inference:
+        atom_task = "vLLM 실제 추론 처리 중"
+        atom_title = ", ".join(vllm_containers)
+        atom_next = "-"
     else:
         atom_task = "신규 파일 감시 및 vLLM 대기"
+        atom_title = "신규 NAS 이벤트 감시"
         atom_next = "신규 입력 발생 시 즉시 처리"
 
     mac_jobs = pipeline.get("mac_jobs") or []
     mac_job = next((j for j in mac_jobs if j.get("status") == "drafting"), None) or next((j for j in mac_jobs if j.get("status") in {"admin_pending", "review_pending", "reviewed"}), None)
-    mac_title = (mac_job or {}).get("job_id") or "맥 큐 대기"
-    mac_active = mac_drafting > 0
+    mac_live_status = mac_data.get("status") or ""
+    mac_live_active_jobs = mac_data.get("active_jobs") or []
+    mac_live_fresh = mac_live_status not in ("", "Offline", "Sleeping")
+    mac_active = mac_drafting > 0 or bool(mac_live_active_jobs)
     mac_waiting = mac_admin > 0
     if mac_drafting > 0:
         mac_task = "모하비 초안 작성 또는 아우룸 검토 중"
+        mac_title = (mac_job or {}).get("job_id") or "맥 큐 대기"
         mac_next = "완료 시 승인대기로 전환"
     elif mac_admin > 0:
         mac_task = "초안/검토 완료, 운영자 승인 대기"
+        mac_title = (mac_job or {}).get("job_id") or "맥 큐 대기"
         mac_next = "대시보드 승인/거절 또는 아톰 회수"
+    elif mac_live_fresh:
+        # 005 파이프라인 신호가 비어 있어도, 맥이 실제로 하고 있는 일(다른 워처가
+        # 던진 Hermes 작업, 로컬 MLX 추론 등)을 그대로 노출한다.
+        mac_task = mac_live_status
+        if mac_live_active_jobs:
+            mac_title = ", ".join(
+                j.get("job_id") or j.get("profile", "job") for j in mac_live_active_jobs
+            )
+        else:
+            mac_title = "협업 파이프라인 외 작업" if mac_live_status != "대기" else "맥 큐 대기"
+        mac_next = "-"
     else:
         mac_task = "작업 슬롯 대기"
+        mac_title = "맥 큐 대기"
         mac_next = pipeline.get("mac_idle_reason") or "아톰 후보 발생 시 자동 배정"
 
     return {
@@ -309,7 +540,7 @@ def build_ai_activity(pipeline, atom_gpu_util):
             "state": _activity_state(atom_active, atom_waiting),
             "headline": atom_task,
             "job": atom_title,
-            "queue": f"이벤트 {q.get('pending', 0)} · raw {raw} · 처리중 {drafting} · 승인대기 {admin}",
+            "queue": f"이벤트 {q.get('pending', 0)} · 유실상태 {q.get('stale_processing', 0)} · raw {raw} · 처리중 {drafting} · 승인대기 {admin}",
             "next": atom_next,
         },
         "mac": {
@@ -338,7 +569,8 @@ def collect_metrics():
     catalogued = 0        # 텍스트 추출·분류가 끝나 카탈로그된 파일 수 (= metadata 파일 수)
     summary_done = 0      # AI 요약 정상 완료
     summary_failed = 0    # AI 요약 시도했으나 실패
-    summary_pending = 0   # AI 요약 대기 (아직 미시도)
+    summary_pending = 0   # 실제 event_queue 처리 대기/진행
+    summary_excluded = 0  # 추출 성공했지만 AI 요약 대상이 아닌 카메라 이미지 등
     extract_failed = 0    # 텍스트 추출 자체 실패
     recent_files_mac = []
     recent_files_atom = []
@@ -357,10 +589,13 @@ def collect_metrics():
             pass
 
         catalogued = len(file_entries)
-        # ai_summary 블록이 붙으면 파일이 1KB를 넘는다 → <1KB 는 read 없이 '요약 대기'로 확정(초고속).
-        # 1KB 이상인 소수 파일만 실제로 열어 요약 정상/실패를 정확히 구분한다.
+        # ai_summary 블록이 붙으면 파일이 1KB를 넘는다. 과거에는 <1KB 파일을 전부
+        # '요약 대기'로 표시했지만, 대다수는 추출 성공한 카메라 이미지로 요약 제외 대상이다.
+        # 실제 처리 대기는 event_queue에서 읽고, 작은 완료 메타데이터는 별도 제외 수치로 표시한다.
         big_entries = [e for e in file_entries if e[2] >= 1024]
-        summary_pending = catalogued - len(big_entries)
+        summary_excluded = catalogued - len(big_entries)
+        queue_counts = _event_queue_counts()
+        summary_pending = int(queue_counts.get("pending", 0)) + int(queue_counts.get("processing", 0))
 
         if len(big_entries) <= READ_CAP:
             for path, _, _, _ in big_entries:
@@ -382,7 +617,7 @@ def collect_metrics():
         # 최근 이력: mtime 최신순 상위 150개만 열어 맥북/아톰 각각 10개 확보
         STATE_KR = {"done": "요약완료", "failed": "요약실패", "pending": "요약대기", "extract_failed": "추출실패"}
         file_entries.sort(key=lambda x: x[3], reverse=True)
-        for path, name, _, mtime in file_entries[:150]:
+        for path, name, file_size, mtime in file_entries[:150]:
             if len(recent_files_mac) >= 10 and len(recent_files_atom) >= 10:
                 break
             try:
@@ -394,14 +629,22 @@ def collect_metrics():
                 meta_path_str = outputs.get("metadata", "")
                 if _is_ignored_history_path(source_path, meta_path_str):
                     continue
-                category = (meta.get("ai_summary") or {}).get("category") \
-                    or (meta.get("ai_classification") or {}).get("taxon_group") \
+                classification = meta.get("ai_classification") or {}
+                classified_taxon = classification.get("taxon_group")
+                category = (
+                    classified_taxon if classified_taxon not in {None, "", "미확정"} else None
+                ) or classification.get("class_name") \
+                    or classification.get("document_type") \
+                    or (meta.get("ai_summary") or {}).get("category") \
                     or meta.get("category", "미정")
 
+                status_label = STATE_KR.get(state, "요약대기")
+                if file_size < 1024 and meta.get("status") == "success" and state == "pending":
+                    status_label = "처리완료(요약제외)"
                 item = {
                     "filename": meta.get("filename", meta.get("source_name", name.replace(".metadata.json", ""))),
                     "category": category,
-                    "status": STATE_KR.get(state, "요약대기"),
+                    "status": status_label,
                     "time": time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(mtime))
                 }
 
@@ -415,22 +658,30 @@ def collect_metrics():
             except Exception:
                 pass
 
-    # 진행률: 실제 남은 작업인 'AI 요약' 완료율을 기준으로 하며 100%를 넘지 않도록 clamp.
+    # 진행률: 요약 제외 자료는 분모에서 빼고 실제 완료/실패/대기만 반영한다.
     # (기존엔 metadata 수 / 고정분모(94513) 라서 서버에서 210% 같은 값이 나왔다.)
-    summary_progress = round(min(summary_done / catalogued * 100, 100.0), 2) if catalogued else 0.0
+    summary_total = summary_done + summary_failed + summary_pending
+    summary_progress = round(min(summary_done / summary_total * 100, 100.0), 2) if summary_total else 100.0
     catalog_progress = round(min(catalogued / TOTAL_FILES * 100, 100.0), 2) if TOTAL_FILES else 0.0
 
     cpu_val, ram_val = get_cpu_ram_status()
     gpu_info = get_gpu_status()
     mac_data = get_mac_status()
     pipeline_data = get_pipeline_status()
-    ai_activity = build_ai_activity(pipeline_data, gpu_info["util"])
+    # 맥북이 직접 기록·동기화한 가공 이력을 우선한다. 기존 Atom 메타데이터
+    # 경로 판별은 과거 자료를 위한 fallback으로만 유지한다.
+    mac_history = pipeline_data.get("mac_history", [])
+    if isinstance(mac_history, list) and mac_history:
+        recent_files_mac = mac_history[:10]
+    efficiency = get_efficiency_metrics()
+    ai_activity = build_ai_activity(pipeline_data, gpu_info["util"], mac_data, efficiency)
 
     return {
         "catalogued": catalogued,
         "summary_done": summary_done,
         "summary_failed": summary_failed,
         "summary_pending": summary_pending,
+        "summary_excluded": summary_excluded,
         "extract_failed": extract_failed,
         "summary_progress": summary_progress,
         "catalog_progress": catalog_progress,
@@ -441,7 +692,8 @@ def collect_metrics():
             "temp": get_cpu_temp(),
             "gpu_util": gpu_info["util"],
             "gpu_vram": gpu_info["vram"],
-            "gpu_temp": gpu_info["temp"]
+            "gpu_temp": gpu_info["temp"],
+            "gpu_power": gpu_info["power"],
         },
         "mac": {
             "cpu": mac_data.get("cpu", "Offline"),
@@ -456,22 +708,24 @@ def collect_metrics():
         "recent_files_atom": recent_files_atom,
         "pipeline": pipeline_data,
         "ai_activity": ai_activity,
+        "efficiency": efficiency,
         "literature": get_lit_coverage()
     }
 
 # 전역 캐시 딕셔너리 및 동기화 락
 import threading
 cached_data = {
-    "catalogued": 0, "summary_done": 0, "summary_failed": 0, "summary_pending": 0, "extract_failed": 0,
+    "catalogued": 0, "summary_done": 0, "summary_failed": 0, "summary_pending": 0, "summary_excluded": 0, "extract_failed": 0,
     "summary_progress": 0.0, "catalog_progress": 0.0, "total_target": TOTAL_FILES,
-    "atom": {"cpu": "N/A", "ram": "N/A", "temp": "N/A", "gpu_util": "N/A", "gpu_vram": "N/A", "gpu_temp": "N/A"},
+    "atom": {"cpu": "N/A", "ram": "N/A", "temp": "N/A", "gpu_util": "N/A", "gpu_vram": "N/A", "gpu_temp": "N/A", "gpu_power": "N/A"},
     "mac": {"cpu": "Offline", "ram": "Offline", "gpu": "Offline", "temp": "Offline", "status": "Offline", "ollama": "Offline", "workers": 0},
     "recent_files_mac": [], "recent_files_atom": [],
+    "efficiency": {"generated_tokens_per_sec": 0.0, "prompt_tokens_per_sec": 0.0, "completed_requests_per_min": 0.0, "running_requests": 0, "waiting_requests": 0, "metrics_endpoints": "0/2", "gateway_state": "unknown", "gateway_active_agents": 0, "batch_worker": {"state": "unknown"}, "incremental_index": {"state": "unknown"}, "event_queue": {"status": {}, "failure_causes": {}, "reconciled": {}}},
     "ai_activity": {"atom": {"state": "idle", "headline": "대기", "job": "-", "queue": "-", "next": "-"}, "mac": {"state": "idle", "headline": "대기", "job": "-", "queue": "-", "next": "-"}},
     "pipeline": {"raw": 0, "drafting_atom": 0, "review_pending": 0, "published": 0, "nas_deliverables": 0,
                  "corpus_docs": 0, "overnight_updated": "", "svc_engine": "unknown", "svc_tracker": "unknown",
                  "svc_deployer": "unknown", "admin_pending": 0, "mac_admin_pending": -1, "total_admin_pending": 0, "mac_drafting": -1, "mac_launchd": "unknown", "mac_updated": "",
-                 "mac_jobs": [], "mac_active_jobs": [], "mac_idle_reason": "", "mac_last_action": "", "mac_available_slots": -1}
+                 "mac_jobs": [], "mac_history": [], "mac_active_jobs": [], "mac_idle_reason": "", "mac_last_action": "", "mac_available_slots": -1}
 }
 
 def cache_updater_loop():
@@ -540,8 +794,14 @@ def _drafting_count():
     ids = set()
     for path in drafting.glob("*.summary.md"):
         job_id = _job_id_from_path(path)
-        if job_id not in advanced:
-            ids.add(job_id)
+        if job_id in advanced:
+            continue
+        draft = drafting / f"{job_id}.draft.md"
+        if draft.exists():
+            meta = _parse_frontmatter_text(_read_text_safe(draft, limit=1200))
+            if meta.get("status", "drafting") != "drafting":
+                continue
+        ids.add(job_id)
     return len(ids)
 
 
@@ -822,6 +1082,9 @@ def apply_pipeline_action(job_id, action):
     if not draft.exists():
         raise FileNotFoundError(f"승인대기 draft를 찾을 수 없습니다: {job_id}")
     if action == "approve":
+        gate = validate_draft_file(draft)
+        if not gate["ok"]:
+            raise ValueError("품질 게이트 차단: " + " | ".join(gate["reasons"]))
         _write_frontmatter(draft, {"status": "reviewed", "assigned_agent": "Aurum"})
         return {"ok": True, "job_id": job_id, "action": action, "message": "승인했습니다. 배포기가 reviewed 문서를 배포합니다."}
     _write_frontmatter(draft, {"status": "rejected", "assigned_agent": "Aurum"})
@@ -1658,7 +1921,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                 </div>
                 <div class="metric-card">
                     <div class="metric-value" style="color: #dbe5ef;" id="val-remaining">0</div>
-                    <div class="metric-label">요약 대기</div>
+                    <div class="metric-label">실제 처리 대기</div>
                 </div>
             </div>
 
@@ -1716,26 +1979,50 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             </div>
             <div class="hw-grid">
                 <div class="hw-metric">
-                    <div class="hw-metric-label">문헌 수집 종수</div>
+                    <div class="hw-metric-label">검색됨 (관련 문헌 1건↑)</div>
                     <div class="hw-metric-value" id="lit-covered" style="color: var(--accent-green);">-</div>
                     <div class="hw-metric-sub" id="lit-covered-sub" style="font-size:0.62rem;color:var(--text-sub);line-height:1;"></div>
+                </div>
+                <div class="hw-metric">
+                    <div class="hw-metric-label">근거 사용 가능</div>
+                    <div class="hw-metric-value" id="lit-evidence" style="color: var(--accent-blue);">-</div>
+                    <div class="hw-metric-sub" style="font-size:0.62rem;color:var(--text-sub);line-height:1;">초록·DOI·영향 문헌 충족</div>
+                </div>
+                <div class="hw-metric">
+                    <div class="hw-metric-label">보고서 사용 가능</div>
+                    <div class="hw-metric-value" id="lit-report" style="color: var(--accent-green);">-</div>
+                    <div class="hw-metric-sub" style="font-size:0.62rem;color:var(--text-sub);line-height:1;">섹션 2개↑ 인용검증 통과</div>
+                </div>
+                <div class="hw-metric">
+                    <div class="hw-metric-label">국내 근거 부족 종</div>
+                    <div class="hw-metric-value" id="lit-domestic-gap" style="color: var(--accent-amber);">-</div>
+                </div>
+                <div class="hw-metric">
+                    <div class="hw-metric-label">제목만 확보 (초록 없음)</div>
+                    <div class="hw-metric-value" id="lit-title-only">-</div>
                 </div>
                 <div class="hw-metric">
                     <div class="hw-metric-label">수집 문헌 총계</div>
                     <div class="hw-metric-value" id="lit-papers" style="color: var(--accent-blue);">-</div>
                 </div>
                 <div class="hw-metric">
-                    <div class="hw-metric-label">출처 KCI·웹·해외</div>
+                    <div class="hw-metric-label">출처 국내·볼트·해외·CR·S2</div>
                     <div class="hw-metric-value" id="lit-sources" style="font-size:1.15rem;color: var(--accent-amber);">-</div>
                 </div>
                 <div class="hw-metric">
-                    <div class="hw-metric-label">미탐색 종</div>
+                    <div class="hw-metric-label">관련 문헌 미확보 종</div>
                     <div class="hw-metric-value" id="lit-remaining">-</div>
                     <div class="hw-metric-sub" id="lit-zero-sub" style="font-size:0.62rem;color:var(--text-sub);line-height:1;"></div>
                 </div>
             </div>
             <div class="service-row">
                 <span id="lit-category">분류군: -</span>
+            </div>
+            <div style="overflow-x:auto;">
+                <table style="width:100%;font-size:0.72rem;">
+                    <thead><tr><th>검색 출처</th><th>성공</th><th>0건</th><th>429</th><th>오류</th><th>최근 성공</th><th>다음 재시도 · 상태</th></tr></thead>
+                    <tbody id="lit-source-state"><tr><td colspan="7">-</td></tr></tbody>
+                </table>
             </div>
         </div>
     </div>
@@ -1795,7 +2082,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                         <div class="hw-metric-value" id="atom-temp">-</div>
                     </div>
                     <div class="hw-metric">
-                        <div class="hw-metric-label">GPU 로드율</div>
+                        <div class="hw-metric-label">GPU 표시값</div>
                         <div class="hw-metric-value" id="atom-gpu-util">-</div>
                     </div>
                     <div class="hw-metric">
@@ -1805,6 +2092,22 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                     <div class="hw-metric">
                         <div class="hw-metric-label">VRAM 점유율</div>
                         <div class="hw-metric-value" id="atom-gpu-vram">-</div>
+                    </div>
+                    <div class="hw-metric">
+                        <div class="hw-metric-label">GPU 소비전력</div>
+                        <div class="hw-metric-value" id="atom-gpu-power">-</div>
+                    </div>
+                    <div class="hw-metric">
+                        <div class="hw-metric-label">실제 생성속도</div>
+                        <div class="hw-metric-value" id="atom-token-rate">-</div>
+                    </div>
+                    <div class="hw-metric">
+                        <div class="hw-metric-label">추론 실행·대기</div>
+                        <div class="hw-metric-value" id="atom-request-state">-</div>
+                    </div>
+                    <div class="hw-metric">
+                        <div class="hw-metric-label">배치·증분색인</div>
+                        <div class="hw-metric-value" id="atom-batch-state" style="font-size:1.05rem;">-</div>
                     </div>
                 </div>
             </div>
@@ -2112,6 +2415,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                 document.getElementById('progress-bar').style.width = data.summary_progress + '%';
                 document.getElementById('catalog-info').innerText =
                     `· 카탈로그 ${data.catalogued.toLocaleString()}건 (${data.catalog_progress}%)`
+                    + (data.summary_excluded ? ` · 요약 제외 ${data.summary_excluded.toLocaleString()}` : '')
                     + (data.extract_failed ? ` · 추출실패 ${data.extract_failed.toLocaleString()}` : '');
 
                 // 3. 아톰 리소스 갱신
@@ -2121,6 +2425,17 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                 updateMetric('atom-gpu-util', data.atom.gpu_util, 'load');
                 updateMetric('atom-gpu-temp', data.atom.gpu_temp, 'temp');
                 updateMetric('atom-gpu-vram', data.atom.gpu_vram, '');
+                updateMetric('atom-gpu-power', data.atom.gpu_power || 'N/A', '');
+                if (data.efficiency) {
+                    const ef = data.efficiency;
+                    updateMetric('atom-token-rate', `${Number(ef.generated_tokens_per_sec || 0).toFixed(1)} tok/s`, '');
+                    updateMetric('atom-request-state', `${ef.running_requests || 0} · ${ef.waiting_requests || 0}`, (ef.waiting_requests || 0) > 0 ? 'count-risk' : '');
+                    const batchState = (ef.batch_worker || {}).state || 'unknown';
+                    const indexState = (ef.incremental_index || {}).state || 'unknown';
+                    const queueState = ((ef.event_queue || {}).status || {});
+                    const queueText = `대기 ${queueState.pending || 0} · 격리 ${queueState.quarantined_missing || 0} · 실패 ${queueState.failed || 0}`;
+                    updateMetric('atom-batch-state', `${batchState} · ${indexState} | ${queueText}`, '');
+                }
 
                 // 4. 맥북 리소스 갱신
                 updateMetric('mac-cpu', data.mac.cpu, 'load');
@@ -2163,14 +2478,32 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                 if (data.literature) {
                     const lt = data.literature;
                     const bs = lt.by_source || {};
-                    updateMetric('lit-covered', `${lt.covered||0} / ${lt.total_species||282}`, '');
+                    const total = lt.total_species || 282;
+                    const stage = (v) => (v === undefined || v === null) ? '-' : `${v} / ${total}`;
+                    updateMetric('lit-covered', stage(lt.discovered), '');
+                    updateMetric('lit-evidence', stage(lt.evidence_ready), '');
+                    updateMetric('lit-report', stage(lt.report_ready), '');
+                    updateMetric('lit-domestic-gap', lt.domestic_gap ?? '-', '');
+                    updateMetric('lit-title-only', lt.title_only ?? '-', '');
                     const cSub = document.getElementById('lit-covered-sub');
-                    if (cSub) cSub.innerText = `진행 ${lt.progress_pct||0}%`;
+                    if (cSub) cSub.innerText = `원장상 문헌 보유 ${lt.covered||0}종 (무관 문헌 포함)`;
+                    const srcBody = document.getElementById('lit-source-state');
+                    const srcRows = Object.entries(lt.sources || {});
+                    if (srcBody && srcRows.length) {
+                        srcBody.replaceChildren(...srcRows.map(([name, r]) => {
+                            const tr = document.createElement('tr');
+                            [name, r.success_count, r.zero_count, r['429_count'], r.error_count,
+                             r.last_success || '-', r.retry_at || (r.error && !r.success_count ? r.error : '-')]
+                                .forEach(v => { const td = document.createElement('td'); td.textContent = v; tr.appendChild(td); });
+                            return tr;
+                        }));
+                    }
                     updateMetric('lit-papers', (lt.papers_total||0).toLocaleString(), '');
-                    updateMetric('lit-sources', `${bs.KCI||0}·${bs.web||0}·${bs.foreign||0}`, '');
-                    updateMetric('lit-remaining', (lt.remaining||0).toLocaleString(), '');
+                    const domesticSources = (bs.KCI||0) + (bs.web||0) + (bs.news||0) + (bs['지식백과']||0);
+                    updateMetric('lit-sources', `${domesticSources}·${bs.vault||0}·${bs.foreign||0}·${bs.crossref||0}·${bs.semantic_scholar||0}`, '');
                     const zSub = document.getElementById('lit-zero-sub');
-                    if (zSub) zSub.innerText = lt.zero_hit ? `0건 ${lt.zero_hit}` : '';
+                    if (zSub) zSub.innerText = `미탐색 ${lt.remaining||0} · 검색0건 ${lt.zero_hit||0}`;
+                    updateMetric('lit-remaining', (lt.total_species||282) - (lt.discovered||0), '');
                     const luEl = document.getElementById('lit-updated');
                     if (luEl) luEl.innerText = lt.updated ? ('· 갱신 ' + lt.updated) : '';
                     const cat = lt.by_category || {};
@@ -2190,8 +2523,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                     let html = '';
                     if (files && files.length > 0) {
                         files.forEach(file => {
-                            const badgeClass = file.status === '요약완료' ? 'badge-success'
-                                : (file.status === '요약대기' ? 'badge-pending' : 'badge-fail');
+                            const badgeClass = (file.status === '요약완료' || file.status.includes('완료')) ? 'badge-success'
+                                : (file.status === '요약대기' || file.status.includes('대기') || file.status.includes('가공중')) ? 'badge-pending' : 'badge-fail';
                             html += `
                                 <tr>
                                     <td>${file.filename}</td>
